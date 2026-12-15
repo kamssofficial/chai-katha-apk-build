@@ -1,0 +1,134 @@
+# Builds the Chai Katha waiter APK and drafts its release for review.
+#
+# The source lives in the private repo kamssofficial/chai-katha-android and stays there: this
+# workflow checks that repo out with a read-only token, builds it, runs the phone test on an
+# emulator, and drafts a release in kamssofficial/chai-katha-counter. Nothing here publishes by
+# itself. A draft release is ignored by the app's updater, so a build only reaches a phone after
+# it has been looked at and published by hand.
+#
+# This repo carries nothing of the shop's: no menu, no prices, no data. Just this workflow.
+
+name: Build Chai Katha APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 'Build number N: versionCode 1000+N, versionName 3.0.N, release tag waiter-native-vN'
+        default: '72'
+      ref:
+        description: 'Commit in kamssofficial/chai-katha-android to build'
+        default: 'b8f13a3db5b1fb29c82b3b2f109b93d1aa4a4aaf'
+      draft:
+        description: 'Draft the release in kamssofficial/chai-katha-counter (a draft is offered to no phone)'
+        default: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Source (private repo; the token is not left in the checkout)
+        uses: actions/checkout@v4
+        with:
+          repository: kamssofficial/chai-katha-android
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+
+      - name: Keystore
+        run: echo "$KS" | base64 -d > "$RUNNER_TEMP/ck.jks"
+        env: { KS: '${{ secrets.CK_KEYSTORE_B64 }}' }
+
+      # Keyless on purpose: no shop key reaches this build, so it behaves exactly like a normal
+      # waiter build and the shop approves the device the way it already does.
+      - name: Build
+        run: |
+          gradle --no-daemon :nativeapp:assembleRelease
+          APK=$(find nativeapp/build/outputs/apk/release -name '*.apk' | head -1)
+          test -n "$APK" || { echo 'no APK produced'; exit 1; }
+          cp "$APK" ChaiKatha.apk
+          echo "built: $APK"
+          echo "shop key in this build: no"
+        env:
+          CK_VERSION_CODE: ${{ inputs.build }}
+          CK_KEYSTORE: ${{ runner.temp }}/ck.jks
+          CK_STORE_PASS: ${{ secrets.CK_STORE_PASS }}
+          CK_KEY_ALIAS: ${{ secrets.CK_KEY_ALIAS }}
+
+      - name: Show what got built
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | tail -1)"
+          ls -l ChaiKatha.apk
+          "$BT/aapt2" dump badging ChaiKatha.apk | head -6
+          echo '--- signing certificate:'
+          "$BT/apksigner" verify --print-certs ChaiKatha.apk | grep -E 'SHA-256|Signer #1 certificate DN|Verified using'
+
+      - name: Update verifier tests
+        run: gradle --no-daemon :nativeapp:testReleaseUnitTest --info
+        env:
+          CK_APK: ${{ github.workspace }}/ChaiKatha.apk
+
+      # The runner image has ~3.5 GB free and the API 33 image wants ~7.4 GB for its userdata
+      # partition. These are preinstalled toolchains this build never touches.
+      - name: Free disk space for the emulator
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android/sdk/extras || true
+          sudo docker image prune -af || true
+          df -h / | tail -1
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      # Runs before anything is drafted: a build that cannot open on a real Android system image
+      # must never reach a waiter's phone.
+      - name: Phone test (native app)
+        timeout-minutes: 25
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          script: bash .github/emu-native.sh
+
+      - name: Phone test results in the log
+        if: always()
+        run: |
+          echo '--- shots/results.txt'
+          cat shots/results.txt 2>/dev/null || echo '(no results file)'
+          ls -l shots 2>/dev/null || true
+
+      - name: Digest for the update check
+        if: ${{ success() && inputs.draft == 'true' }}
+        run: sha256sum ChaiKatha.apk | tee ChaiKatha.apk.sha256
+
+      - name: Draft release
+        if: ${{ success() && inputs.draft == 'true' }}
+        run: |
+          gh release create "waiter-native-v${{ inputs.build }}" ChaiKatha.apk ChaiKatha.apk.sha256 \
+            --repo kamssofficial/chai-katha-counter \
+            --title "Chai Katha waiter v${{ inputs.build }}" \
+            --notes "Waiter app for Android. A second bill printed from the same screen gets its own number, and the Bills list total matches the paper, delivery charge and discount included." \
+            --draft
+        env: { GH_TOKEN: '${{ secrets.PUBLISH_TOKEN }}' }
+
+      - name: Attach the phone screenshots to the draft
+        if: ${{ always() && inputs.draft == 'true' }}
+        run: |
+          gh release upload "waiter-native-v${{ inputs.build }}" shots/*.png \
+            --repo kamssofficial/chai-katha-counter --clobber
+        env: { GH_TOKEN: '${{ secrets.PUBLISH_TOKEN }}' }
