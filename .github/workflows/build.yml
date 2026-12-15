@@ -24,18 +24,20 @@ on:
         default: 'true'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Source (private repo; the token is not left in the checkout)
+      # A read-only deploy key, valid for this one repo and nothing else. It cannot read any
+      # other repo, cannot write anything, and cannot touch settings.
+      - name: Source (private repo, read-only deploy key)
         uses: actions/checkout@v4
         with:
           repository: kamssofficial/chai-katha-android
           ref: ${{ inputs.ref }}
-          token: ${{ secrets.SOURCE_TOKEN }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
 
       - uses: actions/setup-java@v4
@@ -119,16 +121,14 @@ jobs:
       - name: Draft release
         if: ${{ success() && inputs.draft == 'true' }}
         run: |
-          gh release create "waiter-native-v${{ inputs.build }}" ChaiKatha.apk ChaiKatha.apk.sha256 \
-            --repo kamssofficial/chai-katha-counter \
-            --title "Chai Katha waiter v${{ inputs.build }}" \
-            --notes "Waiter app for Android. A second bill printed from the same screen gets its own number, and the Bills list total matches the paper, delivery charge and discount included." \
+          gh release create "build-${{ inputs.build }}" ChaiKatha.apk ChaiKatha.apk.sha256 \
+            --title "Chai Katha APK build ${{ inputs.build }}" \
+            --notes "Built from the private source repo at ${{ inputs.ref }}. versionCode 1000+${{ inputs.build }}, signed, keyless." \
             --draft
-        env: { GH_TOKEN: '${{ secrets.PUBLISH_TOKEN }}' }
+        env: { GH_TOKEN: '${{ github.token }}' }
 
       - name: Attach the phone screenshots to the draft
         if: ${{ always() && inputs.draft == 'true' }}
         run: |
-          gh release upload "waiter-native-v${{ inputs.build }}" shots/*.png \
-            --repo kamssofficial/chai-katha-counter --clobber
-        env: { GH_TOKEN: '${{ secrets.PUBLISH_TOKEN }}' }
+          gh release upload "build-${{ inputs.build }}" shots/*.png --clobber
+        env: { GH_TOKEN: '${{ github.token }}' }
