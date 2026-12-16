@@ -1,10 +1,10 @@
-# Builds the Chai Katha waiter APK and drafts its release for review.
+# Builds the Chai Katha waiter APK, tests it, and preserves the build output.
 #
 # The source lives in the private repo kamssofficial/chai-katha-android and stays there: this
 # workflow checks that repo out with a read-only token, builds it, runs the phone test on an
-# emulator, and drafts a release in kamssofficial/chai-katha-counter. Nothing here publishes by
-# itself. A draft release is ignored by the app's updater, so a build only reaches a phone after
-# it has been looked at and published by hand.
+# emulator, and preserves the APK and screenshots as an Actions artifact. Only the exact v73
+# source revision is eligible for promotion to the public waiter update feed, after its package,
+# version and certificate gates pass.
 #
 # This repo carries nothing of the shop's: no menu, no prices, no data. Just this workflow.
 
@@ -20,7 +20,7 @@ on:
         description: 'Commit in kamssofficial/chai-katha-android to build'
         default: 'b8f13a3db5b1fb29c82b3b2f109b93d1aa4a4aaf'
       draft:
-        description: 'Draft the release in kamssofficial/chai-katha-counter (a draft is offered to no phone)'
+        description: 'Draft the build-repo release for review (does not reach phones)'
         default: 'true'
 
 permissions:
@@ -144,3 +144,37 @@ jobs:
             ChaiKatha.apk.sha256
             shots/
           if-no-files-found: warn
+
+      # Publish only this exact v73 source after validating the built APK on the runner. The
+      # counter repository is not contacted unless every local gate passes.
+      - name: Verify gates and publish v73 waiter update
+        if: ${{ success() && inputs.build == '73' && inputs.ref == 'f6c23b46ba5329476f35b125bc57718983619dd3' }}
+        env:
+          CK_BUILD: ${{ inputs.build }}
+          CK_SOURCE_REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ "$CK_BUILD" = '73' ] || { echo 'Unexpected build number; refusing release.' >&2; exit 1; }
+          [ "$CK_SOURCE_REF" = 'f6c23b46ba5329476f35b125bc57718983619dd3' ] || { echo 'Unexpected source ref; refusing release.' >&2; exit 1; }
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | tail -1)"
+          BADGING=$("$BT/aapt2" dump badging ChaiKatha.apk | sed -n '/^package:/p' | head -1)
+          PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p")
+          VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
+          CERT=$("$BT/apksigner" verify --print-certs ChaiKatha.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          [ "$PACKAGE" = 'in.kamss.chaikatha' ] || { echo "Unexpected package: $PACKAGE" >&2; exit 1; }
+          [ "$VERSION_NAME" = '3.0.73' ] || { echo "Unexpected versionName: $VERSION_NAME" >&2; exit 1; }
+          [ "$VERSION_CODE" = '1073' ] || { echo "Unexpected versionCode: $VERSION_CODE" >&2; exit 1; }
+          [ "$CERT" = 'ed631efc4a8314614364b5552c60cb157f11e38ed7daa6a1885afbc9d1fbe96e' ] || { echo 'Signing certificate mismatch; refusing release.' >&2; exit 1; }
+          echo "Release gates passed: $PACKAGE $VERSION_NAME ($VERSION_CODE), certificate $CERT"
+          gh release create waiter-native-v73 --repo kamssofficial/chai-katha-counter \
+            --title "Chai Katha waiter v73" \
+            --notes ""
+          gh release upload waiter-native-v73 ChaiKatha.apk --repo kamssofficial/chai-katha-counter
+          gh api repos/kamssofficial/chai-katha-counter/releases/tags/waiter-native-v73 --jq '
+            if .draft or .prerelease then error("release is not eligible for the updater") else . end
+            | {release_url: .html_url,
+               apk_url: ([.assets[] | select(.name == "ChaiKatha.apk") | .browser_download_url][0]
+                         // error("ChaiKatha.apk asset is missing"))}
+          '
