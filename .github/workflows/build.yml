@@ -3,8 +3,8 @@
 # The source lives in the private repo kamssofficial/chai-katha-android and stays there: this
 # workflow checks that repo out with a read-only token, builds it, runs the phone test on an
 # emulator, and preserves the APK and screenshots as an Actions artifact. Only the exact v73
-# source revision is eligible for promotion to the public waiter update feed, after its package,
-# version and certificate gates pass.
+# source revision is eligible for publication after its package, version and certificate gates pass.
+# The counter repository verifies the public build asset again before publishing the waiter update.
 #
 # This repo carries nothing of the shop's: no menu, no prices, no data. Just this workflow.
 
@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       build:
-        description: 'Build number N: versionCode 1000+N, versionName 3.0.N, release tag waiter-native-vN'
+        description: 'Build number N: versionCode 1000+N, versionName 3.0.N; gated v73 publishes build-73 here'
         default: '72'
       ref:
         description: 'Commit in kamssofficial/chai-katha-android to build'
@@ -119,7 +119,7 @@ jobs:
         run: sha256sum ChaiKatha.apk | tee ChaiKatha.apk.sha256
 
       - name: Draft release
-        if: ${{ success() && inputs.draft == 'true' }}
+        if: ${{ success() && inputs.draft == 'true' && inputs.build != '73' }}
         run: |
           gh release create "build-${{ inputs.build }}" ChaiKatha.apk ChaiKatha.apk.sha256 \
             --repo kamssofficial/chai-katha-apk-build \
@@ -129,7 +129,7 @@ jobs:
         env: { GH_TOKEN: '${{ github.token }}' }
 
       - name: Attach the phone screenshots to the draft
-        if: ${{ always() && inputs.draft == 'true' }}
+        if: ${{ always() && inputs.draft == 'true' && inputs.build != '73' }}
         run: |
           gh release upload "build-${{ inputs.build }}" shots/*.png --clobber --repo kamssofficial/chai-katha-apk-build
         env: { GH_TOKEN: '${{ github.token }}' }
@@ -145,14 +145,14 @@ jobs:
             shots/
           if-no-files-found: warn
 
-      # Publish only this exact v73 source after validating the built APK on the runner. The
-      # counter repository is not contacted unless every local gate passes.
-      - name: Verify gates and publish v73 waiter update
+      # Only this exact v73 source can publish, and only after all APK gates pass. The counter
+      # repo is not contacted here; it re-downloads and verifies this public build asset itself.
+      - name: Verify APK gates and publish the v73 build asset
         if: ${{ success() && inputs.build == '73' && inputs.ref == 'f6c23b46ba5329476f35b125bc57718983619dd3' }}
         env:
           CK_BUILD: ${{ inputs.build }}
           CK_SOURCE_REF: ${{ inputs.ref }}
-          GH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [ "$CK_BUILD" = '73' ] || { echo 'Unexpected build number; refusing release.' >&2; exit 1; }
@@ -168,12 +168,11 @@ jobs:
           [ "$VERSION_CODE" = '1073' ] || { echo "Unexpected versionCode: $VERSION_CODE" >&2; exit 1; }
           [ "$CERT" = 'ed631efc4a8314614364b5552c60cb157f11e38ed7daa6a1885afbc9d1fbe96e' ] || { echo 'Signing certificate mismatch; refusing release.' >&2; exit 1; }
           echo "Release gates passed: $PACKAGE $VERSION_NAME ($VERSION_CODE), certificate $CERT"
-          gh release create waiter-native-v73 --repo kamssofficial/chai-katha-counter \
-            --title "Chai Katha waiter v73" \
-            --notes ""
-          gh release upload waiter-native-v73 ChaiKatha.apk --repo kamssofficial/chai-katha-counter
-          gh api repos/kamssofficial/chai-katha-counter/releases/tags/waiter-native-v73 --jq '
-            if .draft or .prerelease then error("release is not eligible for the updater") else . end
+          gh release create build-73 ChaiKatha.apk --repo kamssofficial/chai-katha-apk-build \
+            --title "Chai Katha APK build 73" \
+            --notes "Built from kamssofficial/chai-katha-android@$CK_SOURCE_REF. APK gates verified before publishing."
+          gh api repos/kamssofficial/chai-katha-apk-build/releases/tags/build-73 --jq '
+            if .draft or .prerelease then error("build asset release is not published") else . end
             | {release_url: .html_url,
                apk_url: ([.assets[] | select(.name == "ChaiKatha.apk") | .browser_download_url][0]
                          // error("ChaiKatha.apk asset is missing"))}
